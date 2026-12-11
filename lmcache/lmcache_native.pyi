@@ -55,6 +55,7 @@ class PageBufferShapeDesc:
     num_planes: int
     plane_slot_bytes: tuple[int, ...]
     plane_block_stride_bytes: tuple[int, ...]
+    pack_kv_per_head: bool
 
     def __init__(self) -> None: ...
 

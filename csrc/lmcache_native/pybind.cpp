@@ -89,6 +89,7 @@ PYBIND11_MODULE(lmcache_native, m) {
       .def_readwrite("block_stride_elems",
                      &PageBufferShapeDesc::block_stride_elems)
       .def_readwrite("num_planes", &PageBufferShapeDesc::num_planes)
+      .def_readwrite("pack_kv_per_head", &PageBufferShapeDesc::pack_kv_per_head)
       .def_property(
           "plane_slot_bytes",
           [](const PageBufferShapeDesc& s) {

@@ -50,6 +50,9 @@ struct PageBufferShapeDesc {
   // (NL_X_NP_X_NB_BS_ONE_HS / NL_X_TWO_X_NB_BS_NH_HS), filled by
   // make_page_buffer_shape_desc; num_planes == 0 for all other formats.
   int32_t num_planes = 0;
+  // Request adjacent K and V per head in the LMCache object. The device
+  // plane geometry still describes the original paged buffers.
+  bool pack_kv_per_head = false;
   // Per-plane payload bytes per token slot (shape[2]*shape[3]*element_size).
   int64_t plane_slot_bytes[4] = {};
   // Per-plane per-block dim-0 step in bytes (stride(0)*element_size).
