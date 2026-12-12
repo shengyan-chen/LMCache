@@ -29,19 +29,21 @@ public:
     layout_ = layout;
     one_pointer_per_layer_ = one_pointer_per_layer;
 
-    // UB segmentation: every token row occupies AlignUp32(payload) in UB
+    // UB segmentation: every copy row occupies AlignUp32(copy_row_bytes) in UB
     // (DataCopyPad rounds each row up to the 32B boundary). All planes share
     // one queue buffer, so the segment must fit the widest aligned row.
     const int64_t max_row = MaxAlignedRowBytes();
     // One in-flight segment per queue slot: host guarantees
-    // align_up32(payload) <= ub_budget / kBlockTransferQueueDepth, so
+    // align_up32(copy_row_bytes) <= ub_budget / kBlockTransferQueueDepth, so
     // fit >= 1. ub_bytes == 0 -> built-in conservative default (see
     // layout.h).
     const int64_t ub_budget =
         ub_bytes > 0 ? ub_bytes : kvcache_ops::kBlockTransferUbBytes;
     const int64_t fit =
         ub_budget / (kvcache_ops::kBlockTransferQueueDepth * max_row);
-    int64_t rows = fit < bs ? fit : bs;
+    const int64_t rows_per_block =
+        static_cast<int64_t>(bs) * layout_.rows_per_token;
+    int64_t rows = fit < rows_per_block ? fit : rows_per_block;
     // Keep blockCount inside the DataCopyPad range; see
     // kMaxRowsPerDataCopyPad in block_transfer_layout.h.
     if (rows > kvcache_ops::kMaxRowsPerDataCopyPad) {
@@ -50,9 +52,9 @@ public:
     if (rows < 1) {
       rows = 1; // unreachable after host validation; keeps InitBuffer sane
     }
-    tokens_per_segment_ = static_cast<int32_t>(rows);
+    rows_per_segment_ = static_cast<int32_t>(rows);
     pipe->InitBuffer(queue_, kvcache_ops::kBlockTransferQueueDepth,
-                     tokens_per_segment_ * max_row);
+                     rows_per_segment_ * max_row);
   }
 
   template <bool ToEngine> __aicore__ inline void Process() {
@@ -63,7 +65,8 @@ public:
     //            each plane starts at the layer base plus
     //            engine_base_offset_bytes.
     //   separate_plane_ false -> format 13 (one fused plane) or format 17
-    //            (packed multi-plane rows), work item = (layer, block).
+    //            (packed multi-plane rows), or per-head packed format 16.
+    //            Work item = (layer, block).
     //            One core moves every plane of the page so no two cores
     //            share a 32B LMC line.
     const int32_t plane_slots = separate_plane_ ? layout_.num_planes : 1;
@@ -101,7 +104,8 @@ private:
   __aicore__ inline int64_t MaxAlignedRowBytes() const {
     int64_t max_row = 0;
     for (int32_t p = 0; p < layout_.num_planes; ++p) {
-      const int64_t row = AlignUp32(layout_.planes[p].payload_bytes);
+      const int64_t row =
+          AlignUp32(layout_.planes[p].payload_bytes / layout_.rows_per_token);
       max_row = row > max_row ? row : max_row;
     }
     return max_row;
@@ -169,7 +173,12 @@ private:
                                            int32_t block,
                                            int64_t engine_block) {
     const auto& plane = layout_.planes[plane_idx];
-    // Engine side: dense token rows, so the token step equals the payload.
+    // Token/head axes are dense; only the block axis may carry padding.
+    const int64_t copy_row_bytes = plane.payload_bytes / layout_.rows_per_token;
+    const int64_t copy_row_stride =
+        layout_.lmc_token_stride_bytes / layout_.rows_per_token;
+    const int64_t rows_per_block =
+        static_cast<int64_t>(tokens_per_block_) * layout_.rows_per_token;
     auto* engine_ptr = ResolveEnginePlanePtr(layer, plane_idx) +
                        engine_block * plane.engine_block_stride_bytes;
     AscendC::GlobalTensor<uint8_t> engine;
@@ -182,25 +191,21 @@ private:
     // multiple and both GM bases are 32B aligned -> whole segment in one
     // DataCopy. Packed multi-plane rows always take the row path.
     const bool contiguous =
-        layout_.lmc_token_stride_bytes == plane.payload_bytes &&
-        plane.payload_bytes % 32 == 0 &&
+        copy_row_stride == copy_row_bytes && copy_row_bytes % 32 == 0 &&
         reinterpret_cast<uint64_t>(engine_ptr) % 32 == 0 &&
         reinterpret_cast<uint64_t>(lmcache_obj_base_ + lmc_base) % 32 == 0;
 
-    for (int32_t start = 0; start < tokens_per_block_;
-         start += tokens_per_segment_) {
-      const int32_t remaining = tokens_per_block_ - start;
+    for (int64_t start = 0; start < rows_per_block;
+         start += rows_per_segment_) {
+      const int64_t remaining = rows_per_block - start;
       const int32_t rows =
-          remaining < tokens_per_segment_ ? remaining : tokens_per_segment_;
-      const int64_t engine_offset =
-          static_cast<int64_t>(start) * plane.payload_bytes;
-      const int64_t lmc_offset = lmc_base + static_cast<int64_t>(start) *
-                                                layout_.lmc_token_stride_bytes;
+          remaining < rows_per_segment_ ? remaining : rows_per_segment_;
+      const int64_t engine_offset = start * copy_row_bytes;
+      const int64_t lmc_offset = lmc_base + start * copy_row_stride;
 
       auto ub = queue_.AllocTensor<uint8_t>();
       if (contiguous) {
-        const uint32_t bytes =
-            static_cast<uint32_t>(rows * plane.payload_bytes);
+        const uint32_t bytes = static_cast<uint32_t>(rows * copy_row_bytes);
         if constexpr (ToEngine) {
           AscendC::DataCopy(ub, lmcache_obj_[lmc_offset], bytes);
         } else {
@@ -210,18 +215,17 @@ private:
         // Row path, GM -> UB: the source stride is the LMC packed row for
         // H2D (reading LMC), the dense payload for D2H (reading engine).
         if constexpr (ToEngine) {
-          CopyRowsToUb(ub, lmcache_obj_, lmc_offset, rows, plane.payload_bytes,
-                       layout_.lmc_token_stride_bytes);
+          CopyRowsToUb(ub, lmcache_obj_, lmc_offset, rows, copy_row_bytes,
+                       copy_row_stride);
         } else {
-          CopyRowsToUb(ub, engine, engine_offset, rows, plane.payload_bytes,
-                       plane.payload_bytes);
+          CopyRowsToUb(ub, engine, engine_offset, rows, copy_row_bytes,
+                       copy_row_bytes);
         }
       }
       queue_.EnQue(ub); // codespell:ignore enque
       ub = queue_.DeQue<uint8_t>();
       if (contiguous) {
-        const uint32_t bytes =
-            static_cast<uint32_t>(rows * plane.payload_bytes);
+        const uint32_t bytes = static_cast<uint32_t>(rows * copy_row_bytes);
         if constexpr (ToEngine) {
           AscendC::DataCopy(engine[engine_offset], ub, bytes);
         } else {
@@ -230,11 +234,11 @@ private:
       } else {
         // Row path, UB -> GM: same stride choice on the destination side.
         if constexpr (ToEngine) {
-          CopyUbToRows(engine, engine_offset, ub, rows, plane.payload_bytes,
-                       plane.payload_bytes);
+          CopyUbToRows(engine, engine_offset, ub, rows, copy_row_bytes,
+                       copy_row_bytes);
         } else {
-          CopyUbToRows(lmcache_obj_, lmc_offset, ub, rows, plane.payload_bytes,
-                       layout_.lmc_token_stride_bytes);
+          CopyUbToRows(lmcache_obj_, lmc_offset, ub, rows, copy_row_bytes,
+                       copy_row_stride);
         }
       }
       queue_.FreeTensor(ub);
@@ -250,7 +254,7 @@ private:
       queue_;
   kvcache_ops::BlockTransferLayout layout_;
   int32_t blocks_per_obj_, skip_blocks_, num_layers_, engine_block_count_,
-      tokens_per_block_, tokens_per_segment_;
+      tokens_per_block_, rows_per_segment_;
   bool separate_plane_;
   bool one_pointer_per_layer_;
 };
@@ -260,18 +264,20 @@ private:
 extern "C" __global__ __aicore__ void multi_layer_block_transfer_kernel(
     GM_ADDR pointers, GM_ADDR object, GM_ADDR ids, int32_t blocks, int32_t skip,
     int32_t nl, int32_t nb, int32_t bs, bool separate_plane, bool to_engine,
-    int32_t num_planes, int64_t lmc_row_bytes, int64_t lmc_layer_stride,
-    int64_t lmc_object_bytes, int64_t p0_payload, int64_t p0_block_stride,
-    int64_t p0_base, int64_t p1_payload, int64_t p1_block_stride,
-    int64_t p1_base, int64_t p2_payload, int64_t p2_block_stride,
-    int64_t p2_base, int64_t p3_payload, int64_t p3_block_stride,
-    int64_t p3_base, int64_t ub_bytes, bool one_pointer_per_layer,
+    int32_t num_planes, int32_t rows_per_token, int64_t lmc_row_bytes,
+    int64_t lmc_layer_stride, int64_t lmc_object_bytes, int64_t p0_payload,
+    int64_t p0_block_stride, int64_t p0_base, int64_t p1_payload,
+    int64_t p1_block_stride, int64_t p1_base, int64_t p2_payload,
+    int64_t p2_block_stride, int64_t p2_base, int64_t p3_payload,
+    int64_t p3_block_stride, int64_t p3_base, int64_t ub_bytes,
+    bool one_pointer_per_layer,
     // When one_pointer_per_layer, plane GM bases use engine_base_offset_bytes
     // on the layer entry; only the first two offsets are launch arguments.
     // Per-plane pointer tables keep engine_base_offset_bytes at zero.
     int64_t p0_engine_base, int64_t p1_engine_base) {
   kvcache_ops::BlockTransferLayout layout = {};
   layout.num_planes = num_planes;
+  layout.rows_per_token = rows_per_token;
   layout.lmc_token_stride_bytes = lmc_row_bytes;
   layout.lmc_layer_stride_bytes = lmc_layer_stride;
   layout.lmc_object_bytes = lmc_object_bytes;
@@ -309,7 +315,7 @@ void multi_layer_block_transfer_kernel(
   ::multi_layer_block_transfer_kernel<<<block_dim, nullptr, stream>>>(
       paged_buffer_ptrs, lmcache_obj, engine_block_ids, num_blocks_per_object,
       skip_prefix_n_blocks, nl, nb, bs, separate_plane, to_engine,
-      layout.num_planes, layout.lmc_token_stride_bytes,
+      layout.num_planes, layout.rows_per_token, layout.lmc_token_stride_bytes,
       layout.lmc_layer_stride_bytes, layout.lmc_object_bytes,
       layout.planes[0].payload_bytes,
       layout.planes[0].engine_block_stride_bytes,

@@ -87,7 +87,7 @@ int64_t query_ub_budget_bytes() {
 
 struct PreparedGroup {
   kvcache_ops::BlockTransferLayout layout{};
-  bool separate_plane = false;  // format 16: (layer, plane, block) work items
+  bool separate_plane = false;  // disjoint LMC slabs: (layer, plane, block)
   bool one_pointer_per_layer = false;  // format 2: ptrs[layer] + plane offset
   int32_t nl = 0;
   int32_t nb = 0;
@@ -103,12 +103,15 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
   // Format 2 is one [NB, 2, BS, NH, HS] tensor per layer. The pointer table
   // stays one base pointer per layer; plane addresses are base + offset.
   // Axis 1 is two equal slabs (semantic K/V, or opaque page halves).
-  // Its LMC geometry matches format 16.
+  // Its LMC geometry matches the default (unpacked) format 16.
   const bool fmt2 = engine_kv_format == EngineKVFormat::NL_X_NB_TWO_BS_NH_HS;
   const bool fmt13 = engine_kv_format == EngineKVFormat::NL_X_NB_BS_NH_CS;
-  const bool separate =
-      engine_kv_format == EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS || fmt2;
+  const bool fmt16 = engine_kv_format == EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS;
+  const bool separate = fmt16 || fmt2;
   const bool fmt17 = engine_kv_format == EngineKVFormat::NL_X_NP_X_NB_BS_ONE_HS;
+  const bool pack = sd.pack_kv_per_head;
+  TORCH_CHECK(!pack || fmt16,
+              "pack_kv_per_head is supported only for format 16");
   TORCH_CHECK(fmt13 || separate || fmt17,
               "The Ascend block-level MP transfer currently supports "
               "NL_X_NB_TWO_BS_NH_HS (2), NL_X_NB_BS_NH_CS (13), "
@@ -129,6 +132,11 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
   const int64_t scalar_row =
       checked_mul(checked_mul(sd.nh, sd.hs, "nh * hs"), sd.element_size,
                   "LMC scalar row bytes");
+  // Packed GQA copies one head at a time but keeps real token/block geometry.
+  const int32_t rows_per_token = pack ? sd.nh : 1;
+  const int64_t lmc_token_stride =
+      checked_mul(pack ? 2 : 1, scalar_row, "LMC token stride bytes");
+  const int64_t lmc_copy_row_stride = lmc_token_stride / rows_per_token;
   if (fmt13 && sd.num_planes == 0) {
     // Format 13 is one fused [NB, BS, NH, CS] tensor per layer. Its plane
     // geometry is fully determined by the scalar descriptor fields, so no
@@ -196,6 +204,7 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
 
   PreparedGroup group;
   group.layout.num_planes = sd.num_planes;
+  group.layout.rows_per_token = rows_per_token;
   // Per-segment budget: host-queried UB (query_ub_budget_bytes) or the
   // built-in default; the kernel receives the same ub_bytes.
   const int64_t ub_segment =
@@ -207,9 +216,6 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
     const int64_t block_stride = sd.plane_block_stride_bytes[p];
     TORCH_CHECK(payload > 0, "plane ", p, " payload must be positive, got ",
                 payload);
-    TORCH_CHECK(align_up32(payload) <= ub_segment, "plane ", p,
-                " aligned row (", align_up32(payload),
-                " bytes) exceeds the per-segment UB budget (", ub_segment, ")");
     const int64_t span = checked_mul(sd.bs, payload, "plane block span");
     TORCH_CHECK(block_stride >= span, "plane ", p, " block stride (",
                 block_stride, ") is below the dense block span (", span,
@@ -227,10 +233,17 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
                   ") must equal the full scalar row (", scalar_row,
                   ") for format ", static_cast<int>(engine_kv_format));
     }
+    const int64_t copy_row = payload / rows_per_token;
+    TORCH_CHECK(
+        copy_row <= ub_segment && align_up32(copy_row) <= ub_segment, "plane ",
+        p, " copy row (", copy_row,
+        " bytes, rounded up to 32B) exceeds the per-segment UB budget (",
+        ub_segment, ")");
     // LMC packed-row gap = bytes of the OTHER planes in the row; it feeds a
     // uint32 DataCopyPad field (engine-side gap is always 0: dense rows).
-    TORCH_CHECK(scalar_row >= payload && scalar_row - payload <= kCopyGmGapMax,
-                "plane ", p, " LMC row gap (", scalar_row - payload,
+    TORCH_CHECK(lmc_copy_row_stride >= copy_row &&
+                    lmc_copy_row_stride - copy_row <= kCopyGmGapMax,
+                "plane ", p, " LMC row gap (", lmc_copy_row_stride - copy_row,
                 ") exceeds the DataCopyPad GM gap range");
     const int64_t base_offset = plane_base_offsets[p];
     if (fmt2) {
@@ -254,24 +267,30 @@ PreparedGroup prepare_group(const PageBufferShapeDesc& shape_desc,
                 ") for format 17");
   }
 
-  group.layout.lmc_token_stride_bytes = scalar_row;
+  group.layout.lmc_token_stride_bytes = lmc_token_stride;
   group.layout.lmc_layer_stride_bytes =
-      checked_mul(slots_per_object, scalar_row, "LMC layer stride bytes");
+      checked_mul(slots_per_object, lmc_token_stride, "LMC layer stride bytes");
   const int64_t slab =
       checked_mul(sd.nl, group.layout.lmc_layer_stride_bytes, "LMC slab bytes");
   group.layout.lmc_object_bytes =
-      checked_mul(separate ? 2 : 1, slab, "LMC object bytes");
-  if (separate) {
+      checked_mul(separate && !pack ? 2 : 1, slab, "LMC object bytes");
+  if (pack) {
+    // Each token is [K_head0, V_head0, K_head1, V_head1, ...].
+    group.layout.planes[1].lmc_base_offset_bytes = scalar_row / sd.nh;
+  } else if (separate) {
     // 2LTD: K slab first, V slab after (planes[1] base = one full slab).
     group.layout.planes[1].lmc_base_offset_bytes = slab;
   }
   // LMC pages must not share 32B lines.
   TORCH_CHECK(
-      checked_mul(sd.bs, scalar_row, "LMC page bytes") % kGmAlignBytes == 0,
-      "BS * LMC row bytes (", sd.bs * scalar_row, ") must be a multiple of ",
-      kGmAlignBytes, "; otherwise adjacent LMC pages share a 32B line");
+      checked_mul(sd.bs, lmc_token_stride, "LMC page bytes") % kGmAlignBytes ==
+          0,
+      "BS * LMC row bytes (", sd.bs * lmc_token_stride,
+      ") must be a multiple of ", kGmAlignBytes,
+      "; otherwise adjacent LMC pages share a 32B line");
 
-  group.separate_plane = separate;
+  // Packed heads may share a 32B line: the same core must move K and V.
+  group.separate_plane = separate && !pack;
   group.one_pointer_per_layer = fmt2;
   group.nl = sd.nl;
   group.nb = sd.nb;

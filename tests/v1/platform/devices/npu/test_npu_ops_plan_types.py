@@ -125,6 +125,8 @@ def _transfer_natively(
     device: torch.device,
     direction: lmcache_native.TransferDirection,
     fmt: lmcache_native.EngineKVFormat,
+    chunk_size: int = CHUNK,
+    skip_blocks: int = 0,
 ) -> None:
     if path == "direct":
         ops.multi_layer_block_kv_transfer(
@@ -134,21 +136,21 @@ def _transfer_natively(
             device,
             direction,
             built.desc,
-            CHUNK,
+            chunk_size,
             fmt,
-            0,
+            skip_blocks,
         )
     else:
         spec = KernelGroupSpec(
             paged_buffer_ptrs=int(built.table.data_ptr()),
             lmcache_objects_ptrs=[int(obj.data_ptr())],
             shape_desc=built.desc,
-            lmcache_chunk_size=CHUNK,
+            lmcache_chunk_size=chunk_size,
             engine_kv_format=int(fmt),
             block_ids_base=int(block_ids.data_ptr()),
             block_ids_capacity=block_ids.numel(),
         )
-        launch = ops.LaunchVar(0, 0, block_ids.numel(), 1, 0)
+        launch = ops.LaunchVar(0, 0, block_ids.numel(), 1, skip_blocks)
         ops.execute_object_group_transfer(
             int(direction), device, 1 << 26, [spec], [ops.BatchStep([], [launch])]
         )
@@ -239,3 +241,136 @@ def test_factory_desc_moves_the_baseline_bytes(
             for got, expected in zip(native_planes, reference_planes, strict=True):
                 assert torch.any(got.cpu() != 0)
                 assert torch.equal(got.cpu(), expected.cpu())
+
+
+@requires_npu
+@pytest.mark.parametrize("path", ["direct", "plan"])
+@pytest.mark.parametrize("direction", [D2H, H2D], ids=["d2h", "h2d"])
+@pytest.mark.parametrize(
+    "bs, heads, dim, padding, skip",
+    [
+        (4, 1, 8, 0, 0),
+        (4, 2, 8, 2, 0),  # K/V share 32B lines; device blocks have gaps.
+        (4, 3, 8, 2, 1),  # Skip a whole block, not a head row.
+        (4, 2, 8, 0, 2),  # All blocks skipped: preserve destinations.
+        (2048, 4, 8, 0, 0),  # More than 4095 copy rows per block.
+        (1024, 8, 128, 0, 0),  # Multiple UB segments for full-width heads.
+    ],
+    ids=["one-head", "padded", "skip-prefix", "skip-all", "row-limit", "ub-limit"],
+)
+def test_format16_per_head_packing(
+    path: str,
+    direction: lmcache_native.TransferDirection,
+    bs: int,
+    heads: int,
+    dim: int,
+    padding: int,
+    skip: int,
+) -> None:
+    """Explicit packing matches a CPU K/V stack, including untouched bytes.
+
+    Store and load use independent reference data: a matching inverse bug
+    cannot hide behind a round trip. Engine block padding is also checked.
+    The LMC object here is the NPU staging buffer; no Host DMA is involved.
+    """
+    device = torch.device("npu:0")
+    fmt = F.NL_X_TWO_X_NB_BS_NH_HS
+    chunk = bs * len(BLOCK_IDS)
+    source = [
+        [
+            _fill(
+                (NB, bs, heads, dim),
+                torch.bfloat16,
+                torch.device("cpu"),
+                137 * (2 * layer + plane),
+            )
+            for plane in range(2)
+        ]
+        for layer in range(NL)
+    ]
+    fused = torch.stack(
+        [torch.stack([plane[BLOCK_IDS] for plane in layer], dim=-2) for layer in source]
+    ).reshape(1, NL, chunk, heads * 2 * dim)
+    storage = [
+        [
+            torch.full(
+                (NB, bs + padding, heads, dim), -1, dtype=torch.bfloat16, device=device
+            )
+            for _ in range(2)
+        ]
+        for _ in range(NL)
+    ]
+    layers = [[plane[:, :bs] for plane in layer] for layer in storage]
+    if direction == D2H:
+        for layer, reference in zip(layers, source, strict=True):
+            for plane, value in zip(layer, reference, strict=True):
+                plane.copy_(value)
+
+    expected_storage = [[plane.cpu() for plane in layer] for layer in storage]
+    desc = make_page_buffer_shape_desc(
+        cast("list[DiscoverableKVCache]", layers),
+        fmt,
+        layer_idx=0,
+        num_layers_in_group=NL,
+        num_blocks=NB,
+        block_size=bs,
+    )
+    desc.pack_kv_per_head = True
+    table = torch.tensor(
+        [int(plane.data_ptr()) for layer in layers for plane in layer],
+        dtype=torch.int64,
+        device=device,
+    )
+    ids = torch.tensor(BLOCK_IDS, dtype=torch.int64, device=device)
+    obj = (
+        fused.to(device) if direction == H2D else torch.full_like(fused, -1).to(device)
+    )
+    expected_obj = obj.cpu()
+    if direction == D2H:
+        expected_obj[:, :, skip * bs :] = fused[:, :, skip * bs :]
+    else:
+        for layer_idx, layer in enumerate(expected_storage):
+            for plane_idx, plane in enumerate(layer):
+                for block_id in BLOCK_IDS[skip:]:
+                    plane[block_id, :bs] = source[layer_idx][plane_idx][block_id]
+
+    _transfer_natively(
+        _native_ops(),
+        path,
+        _Built(layers, desc, table),
+        obj,
+        ids,
+        device,
+        direction,
+        fmt,
+        chunk_size=chunk,
+        skip_blocks=skip,
+    )
+    assert torch.equal(obj.cpu().view(torch.uint8), expected_obj.view(torch.uint8))
+    for layer, reference in zip(storage, expected_storage, strict=True):
+        for plane, expected in zip(layer, reference, strict=True):
+            assert torch.equal(
+                plane.cpu().view(torch.uint8), expected.view(torch.uint8)
+            )
+
+
+@requires_npu
+@pytest.mark.parametrize("path", ["direct", "plan"])
+@pytest.mark.parametrize(
+    "fmt",
+    [F.NL_X_NB_TWO_BS_NH_HS, F.NL_X_NB_BS_NH_CS, F.NL_X_NP_X_NB_BS_ONE_HS],
+)
+def test_per_head_packing_rejects_other_formats(
+    path: str,
+    fmt: lmcache_native.EngineKVFormat,
+) -> None:
+    """An unsupported packing request fails before touching the destination."""
+    device = torch.device("npu:0")
+    built = _build(F.NL_X_TWO_X_NB_BS_NH_HS, device)
+    built.desc.pack_kv_per_head = True
+    obj = _object(F.NL_X_TWO_X_NB_BS_NH_HS, device)
+    ids = torch.tensor(BLOCK_IDS, dtype=torch.int64, device=device)
+    with pytest.raises(RuntimeError, match="pack_kv_per_head.*format 16"):
+        _transfer_natively(_native_ops(), path, built, obj, ids, device, D2H, fmt)
+    torch.npu.synchronize()
+    assert torch.count_nonzero(obj.cpu()) == 0

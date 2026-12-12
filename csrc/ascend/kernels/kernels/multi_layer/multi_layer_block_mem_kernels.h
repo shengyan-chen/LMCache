@@ -16,10 +16,13 @@ namespace kvcache_ops {
 //       The pointer table is one base data_ptr() per layer. Plane p is
 //       base + plane.engine_base_offset_bytes. The planes are axis-1 slabs
 //       (semantic K/V, or the two halves of an opaque sub-paged page).
-//       LMC layout matches format 16.
+//       LMC layout matches the default (unpacked) format 16.
 //   16 (NL_X_TWO_X_NB_BS_NH_HS): per-layer (K, V) equal-width NHD tensors
 //       -> LMC [2, L, T, NH*HS] (2LTD: K slab first, V slab after); work
 //       items are (layer, plane, block) since K/V live in disjoint slabs.
+//       With pack_kv_per_head: LMC [1, L, T, NH*2*HS], K/V adjacent per
+//       head. rows_per_token == NH and work items are (layer, block),
+//       with both planes owned by the same core to avoid shared 32B lines.
 //   17 (NL_X_NP_X_NB_BS_ONE_HS): per-layer tuple of 1..4 single-head planes
 //       (MLA/DSA/DSv4) -> LMC [L, T, sum(payload)] packed byte rows; work
 //       items are (layer, block) and one AIV core moves every plane of the

@@ -19,15 +19,18 @@
 //   - LMC side (formats 13/17): one packed row per token. Format 13 has one
 //     fused plane; format 17 has lmc_token_stride_bytes = sum(payload_bytes)
 //     and plane p sits at its prefix-sum column offset inside the row.
-//   - Format 16: two independent slabs of nl * lmc_layer_stride_bytes;
+//   - Format 16 by default: two independent slabs of nl * layer_stride;
 //     planes[1].lmc_base_offset_bytes == nl * lmc_layer_stride_bytes.
+//     Per-head packing instead interleaves K/V heads in each token row.
+//     rows_per_token == NH; a copy row is payload_bytes / NH bytes, with
+//     LMC step lmc_token_stride_bytes / NH. Plane V starts one head after K.
 
 namespace kvcache_ops {
 
 constexpr int kMaxPlanes = 4;
 
 // Per-AIV UB staging budget, a conservative cross-SoC floor (950 has 248KB
-// physical UB per vector core). Bounds one token row, not a whole block;
+// physical UB per vector core). Bounds one copy row, not a whole block;
 // full budget contract in
 // docs/design/v1/platform/devices/npu/block_transfer_contract.md section 3.
 constexpr int64_t kBlockTransferUbBytes = 128 * 1024;
@@ -51,6 +54,7 @@ struct PlaneLayout {
 
 struct BlockTransferLayout {
   int32_t num_planes;             // 1..kMaxPlanes (physical planes/layer)
+  int32_t rows_per_token = 1;     // NH for per-head packing, otherwise 1
   int64_t lmc_token_stride_bytes; // LMC packed row width (all planes)
   int64_t lmc_layer_stride_bytes; // bytes per layer = slots_per_object * row
   int64_t lmc_object_bytes;       // total object size

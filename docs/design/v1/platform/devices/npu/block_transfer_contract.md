@@ -16,9 +16,10 @@ host layer enforces it and rejects violations with `TORCH_CHECK`.
 
 | Format | Enum | `separate_plane` | Work item | LMC layout |
 |---|---|---|---|---|
-| 2 | `NL_X_NB_TWO_BS_NH_HS` | `true` | (layer, plane, block) | same LMC layout as format 16. The pointer table is one base `data_ptr()` per layer; plane `p` is `base + engine_base_offset_bytes[p]` (derived by `prepare_group`, section 6) |
+| 2 | `NL_X_NB_TWO_BS_NH_HS` | `true` | (layer, plane, block) | same LMC layout as default format 16. The pointer table is one base `data_ptr()` per layer; plane `p` is `base + engine_base_offset_bytes[p]` (derived by `prepare_group`, section 6) |
 | 13 | `NL_X_NB_BS_NH_CS` | `false` | (layer, block) | `[L, T, NH*CS]`, one fused K/V plane |
-| 16 | `NL_X_TWO_X_NB_BS_NH_HS` | `true` | (layer, plane, block) | `[2, L, T, NH*HS]`, K slab then V slab |
+| 16 (default) | `NL_X_TWO_X_NB_BS_NH_HS` | `true` | (layer, plane, block) | `[2, L, T, NH*HS]`, K slab then V slab |
+| 16 (`pack_kv_per_head`) | `NL_X_TWO_X_NB_BS_NH_HS` | `false` | (layer, block) | `[1, L, T, NH*2*HS]`, adjacent K/V per head (section 8) |
 | 17 | `NL_X_NP_X_NB_BS_ONE_HS` | `false` | (layer, block), all planes moved by one core | `[L, T, sum(payload)]` packed byte rows |
 
 Any other format is rejected by `prepare_group`. With
@@ -44,7 +45,7 @@ Geometry (`prepare_group`, resolved once per group):
 - after geometry resolution, `1 <= num_planes <= 4`; exactly `1` for format
   13, exactly `2` for formats 2 and 16; `nh == 1` for format 17
 - per plane: `payload_bytes > 0` and
-  `AlignUp32(payload_bytes) <= ub_segment` (one aligned row of every plane
+  `AlignUp32(copy_row_bytes) <= ub_segment` (one aligned row of every plane
   fits one queue slot), where `ub_segment` is the host-queried UB budget
   divided by the queue depth (see section 3)
 - per plane: `engine_block_stride_bytes >= bs * payload_bytes` (no block
@@ -57,8 +58,11 @@ Geometry (`prepare_group`, resolved once per group):
 - format 17: `sum(payload_bytes) == nh * hs * element_size`
   (the packed row width)
 - `bs * lmc_row_bytes % 32 == 0` (adjacent LMC pages do not share a 32B line)
-- `lmc_row_bytes - payload_bytes <= uint32 max`
+- `copy_row_stride - copy_row_bytes <= uint32 max`
   (DataCopyPad GM-side gap field is uint32)
+
+`copy_row_bytes = payload_bytes` and `copy_row_stride = lmc_row_bytes`
+unless per-head packing is requested; section 8 defines that case.
 
 Launch variables (`validate_launch`, per transfer):
 
@@ -75,19 +79,20 @@ Producer contract (runtime, not launch-checkable):
 
 ## 3. UB budget and its relation to block size
 
-`kBlockTransferUbBytes` (128KB) bounds a single token ROW, not a whole
+`kBlockTransferUbBytes` (128KB) bounds a single copy ROW, not a whole
 block. The kernel derives its segment size as:
 
 ```
-tokens_per_segment = min(bs,
-                         kBlockTransferUbBytes
-                             / (kBlockTransferQueueDepth
-                                * AlignUp32(max payload_bytes)),
-                         kMaxRowsPerDataCopyPad)
+rows_per_segment = min(bs * rows_per_token,
+                       kBlockTransferUbBytes
+                           / (kBlockTransferQueueDepth
+                              * AlignUp32(max copy_row_bytes)),
+                       kMaxRowsPerDataCopyPad)
 ```
 
 - `bs` (tokens per block) is UNCONSTRAINED: rows are moved in segments of
-  `tokens_per_segment` and one plane block may span multiple segments
+  `rows_per_segment` and one plane block may span multiple segments
+- `rows_per_token == 1` unless per-head packing is requested (section 8).
 - The only hard geometry requirement is that one aligned row of the widest
   plane fits a single queue slot (validated in `prepare_group`).
 - The host queries the real size at launch time via
@@ -102,7 +107,7 @@ Per the AscendC API reference for `DataCopyExtParams`:
 | Field | Range | Kernel usage |
 |---|---|---|
 | `blockCount` | [1, 4095] | rows per segment (clamped to `kMaxRowsPerDataCopyPad`) |
-| `blockLen` | [1, 2097151] bytes | `payload_bytes` per row |
+| `blockLen` | [1, 2097151] bytes | `copy_row_bytes` per row |
 | `srcStride` / `dstStride` | uint32 | GM side in bytes, UB side in 32B blocks |
 
 Alignment: `DataCopyPad` has NO GM-side address alignment constraint; the
@@ -189,3 +194,50 @@ offsets forever.
 Until then, the one-pointer-multi-plane bridge stays supported via host
 `prepare_group` checks (section 2), the `one_pointer_per_layer` launch
 flag, and `engine_base_offset_bytes` on each plane in the layout POD.
+
+## 8. Explicit per-head K/V packing for format 16
+
+With `PageBufferShapeDesc.pack_kv_per_head == true`, format 16 keeps its
+two device planes but stores `[1, L, T, NH * 2 * HS]` on the LMC side.
+Each token is ordered `[K_head0, V_head0, K_head1, V_head1, ...]`.
+The inverse transfer restores the original split engine planes. The flag
+defaults to false, preserving the separate slabs described above. Other
+formats reject the flag rather than interpreting their bytes as GQA.
+
+This is an explicit native capability, not automatic registration policy.
+The caller must supply an object in the matching layout. Cache-context
+shape selection, dtype/model eligibility and cache-key isolation are
+separate integration work; this kernel change does not enable them.
+The intended first integration is BF16, NHD, ordinary non-sub-paged GQA
+with matching TP. The native descriptor carries element width rather than
+dtype identity, so the byte mover cannot distinguish BF16 from FP16.
+
+Host geometry preserves the device descriptor's `bs`, `nh`, `hs`,
+`kv_size` and full-token plane payloads. The internal layout uses
+`rows_per_token = nh` (otherwise 1):
+
+```
+copy_row_bytes[p] = payload_bytes[p] / rows_per_token
+copy_row_stride = lmc_token_stride_bytes / rows_per_token
+rows_per_block = bs * rows_per_token
+
+packed format 16:
+  copy_row_bytes = HS * element_size
+  copy_row_stride = 2 * HS * element_size
+  lmc_token_stride_bytes = NH * copy_row_stride
+  plane_base_offsets = [0, HS * element_size]
+  lmc_layer_stride_bytes = T * lmc_token_stride_bytes
+  lmc_object_bytes = L * lmc_layer_stride_bytes
+```
+
+For this layout, the row budget/gap checks in sections 2–4 apply to
+`copy_row_bytes` and `copy_row_stride`. Segmentation is in `(token, head)`
+rows: `min(rows_per_block, UB slot bytes / max AlignUp32(copy_row_bytes),
+4095)`. `payload_bytes` still describes a full device token, so device
+block strides and LMC block offsets retain their original meaning.
+
+Packed K/V share 32B lines for small heads. `separate_plane` is therefore
+false: one work item owns `(layer, block)` and moves both planes, as for
+format 17. Both the direct entry point and the plan executor use the same
+resolved layout and kernel. Prefix skipping applies to whole device blocks
+in both directions. No additional Host reorder is performed.
