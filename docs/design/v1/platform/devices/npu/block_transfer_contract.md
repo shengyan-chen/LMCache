@@ -204,13 +204,23 @@ The inverse transfer restores the original split engine planes. The flag
 defaults to false, preserving the separate slabs described above. Other
 formats reject the flag rather than interpreting their bytes as GQA.
 
-This is an explicit native capability, not automatic registration policy.
-The caller must supply an object in the matching layout. Cache-context
-shape selection, dtype/model eligibility and cache-key isolation are
-separate integration work; this kernel change does not enable them.
-The intended first integration is BF16, NHD, ordinary non-sub-paged GQA
-with matching TP. The native descriptor carries element width rather than
-dtype identity, so the byte mover cannot distinguish BF16 from FP16.
+The LMCache-driven NPU context selects packing once at registration, before
+allocating staging. It requires an explicit NHD hint, one regular full-attention
+group covering every layer, and two equal BF16 planes per layer with the same
+per-plane block strides across layers. The reported tokens per block must
+equal the physical slots per block. Missing metadata, windowed or recurrent
+groups, auxiliary groups and DCP shards keep their existing object layouts.
+Block padding is allowed. One local KV head still needs per-token K/V packing.
+
+The selection describes the registered views. GQA, MHA and MQA can present
+identical views, and any sub-paging already hidden by the adapter cannot be
+identified here. The context keeps its own packed transfer descriptor so the
+manager's device description stays unchanged. Both native transfer entry
+points and staging/Host shape queries use the context's decision.
+
+Only share packed objects with peers using the same layer and head order,
+TP partition, chunk size and dtype. Split and packed objects have identical
+byte counts. Cache keys do not distinguish them yet, so use an isolated pool.
 
 Host geometry preserves the device descriptor's `bs`, `nh`, `hs`,
 `kv_size` and full-token plane payloads. The internal layout uses

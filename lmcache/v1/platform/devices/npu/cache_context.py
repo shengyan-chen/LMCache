@@ -13,7 +13,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev
-from lmcache.lmcache_native import EngineKVFormat
+from lmcache.lmcache_native import EngineKVFormat, PageBufferShapeDesc
 from lmcache.v1.common.buffer_registration import BufferRegistration
 from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.group_view import engine_group_layer_indices
@@ -24,6 +24,7 @@ from lmcache.v1.common.utils import (
     LayoutHints,
     get_device,
     get_group_data_ptrs,
+    make_page_buffer_shape_desc,
     normalize_and_discover_per_layer_formats,
 )
 from lmcache.v1.platform.base.cache_context import DeviceStagingCacheContext
@@ -39,6 +40,81 @@ logger = init_logger(__name__)
 # CANN hal_kernel_p2p_get_pages rejects a VA that does not start on a 2 MiB
 # boundary. GDS slices this buffer at 16 MiB, so each slice stays aligned.
 _NPU_P2P_ALIGN = 2 * 1024 * 1024
+
+
+def _transfer_descriptors(
+    manager: KVLayerGroupsManager,
+    kv_caches: list[DiscoverableKVCache],
+    layout_hints: LayoutHints | None,
+    engine_group_infos: Sequence[EngineGroupInfo],
+) -> tuple[PageBufferShapeDesc, ...]:
+    """Select the NPU object layout once, without changing the device groups.
+
+    Args:
+        manager: Groups built from the normalized device views.
+        kv_caches: Normalized layers in registration order.
+        layout_hints: Physical layout reported by the worker.
+        engine_group_infos: Original metadata, before missing block sizes
+            are replaced with the physical slot count.
+
+    Returns:
+        One descriptor per kernel group, shared by staging and the copy kernels.
+        Packing depends on physical geometry, including for a single local head.
+    """
+    descs = tuple(group.shape_desc for group in manager.kernel_groups)
+    if (
+        len(descs) != 1
+        or len(engine_group_infos) != 1
+        or not layout_hints
+        or layout_hints.get("kv_layout") != "NHD"
+    ):
+        return descs
+
+    group = manager.kernel_groups[0]
+    info = engine_group_infos[0]
+    sd = descs[0]
+    fmt = group.engine_kv_format
+    if (
+        fmt != EngineKVFormat.NL_X_TWO_X_NB_BS_NH_HS
+        or group.dtype != torch.bfloat16
+        or group.num_layers != len(kv_caches)
+        or info.tokens_per_block != sd.bs
+        or info.sw_size_tokens != -1
+        or info.recurrent_state
+        or info.extra_object_group_tag
+        or info.dcp_shards != 1
+    ):
+        return descs
+
+    # Normalization already checks dense inner rows. Group identity uses K
+    # as its probe, but the kernel applies both first-layer strides to all layers.
+    planes = cast(list[list[torch.Tensor]], kv_caches)
+    strides = sd.plane_block_stride_bytes
+    for layer in planes:
+        for plane, stride in zip(layer, strides, strict=True):
+            if (
+                plane.dtype != torch.bfloat16
+                or plane.shape != (sd.nb, sd.bs, sd.nh, sd.hs)
+                or plane.stride(0) * plane.element_size() != stride
+            ):
+                return descs
+
+    packed = make_page_buffer_shape_desc(
+        kv_caches,
+        fmt,
+        layer_idx=0,
+        num_layers_in_group=sd.nl,
+        num_blocks=sd.nb,
+        block_size=sd.bs,
+        block_stride_elems=sd.block_stride_elems,
+    )
+    packed.pack_kv_per_head = True
+    return (packed,)
+
+
+def _packed_shape(sd: PageBufferShapeDesc, slots: int) -> torch.Size:
+    """Return the fused object shape for a split device descriptor and slot count."""
+    return torch.Size((1, sd.nl, slots, sd.nh * 2 * sd.hs))
 
 
 class _NpuHostCallbackStream:
@@ -92,8 +168,12 @@ class _TempNpuBuffer:
         lmcache_tokens_per_chunk: int,
         device: torch.device,
         max_batch_size: int = 4,
+        *,
+        transfer_descs: tuple[PageBufferShapeDesc, ...],
     ) -> None:
+        """Size and cache staging views using the context's transfer descriptors."""
         self._kv_groups_manager = kv_layer_groups_manager
+        self._transfer_descs = transfer_descs
         self._lmcache_tokens_per_chunk = lmcache_tokens_per_chunk
         self._max_batch_size = max_batch_size
 
@@ -215,7 +295,9 @@ class _TempNpuBuffer:
             EngineKVFormat.NL_X_NP_X_NB_BS_ONE_HS,
         ):
             return torch.Size((group.num_layers, num_slots, group.hidden_dim_size))
-        sd = group.shape_desc
+        sd = self._transfer_descs[kernel_group_idx]
+        if sd.pack_kv_per_head:
+            return _packed_shape(sd, num_slots)
         return torch.Size(
             (sd.kv_size, group.num_layers, num_slots, group.hidden_dim_size)
         )
@@ -303,7 +385,7 @@ class NpuCacheContext(DeviceStagingCacheContext):
         full_sw_kv: bool,
         object_group_transfer: ObjectGroupTransfer | None,
     ) -> None:
-        """Initialize reconstructed tensors and NPU transfer resources."""
+        """Resolve device views and object layout before allocating NPU staging."""
         unwrapped = cast(
             DiscoverableKVCache,
             [wrapper.to_tensor() for wrapper in kv_caches],
@@ -331,6 +413,9 @@ class NpuCacheContext(DeviceStagingCacheContext):
         )
         if full_sw_kv:
             kv_layer_groups_manager.enable_full_sw_kv()
+        self._transfer_descs = _transfer_descriptors(
+            kv_layer_groups_manager, discovered, layout_hints, engine_group_infos
+        )
 
         block_ids_buffer = torch.empty(
             1 << 20,
@@ -365,6 +450,7 @@ class NpuCacheContext(DeviceStagingCacheContext):
 
         self._temp_buffer = _TempNpuBuffer(
             kv_layer_groups_manager=self.kv_layer_groups_manager_,
+            transfer_descs=self._transfer_descs,
             lmcache_tokens_per_chunk=lmcache_tokens_per_chunk,
             device=self.device_,
             max_batch_size=4,
@@ -388,6 +474,19 @@ class NpuCacheContext(DeviceStagingCacheContext):
     def cupy_stream(self) -> _NpuHostCallbackStream:
         """Return a host-callback stream adapter for shared MP code paths."""
         return self.host_callback_stream_
+
+    def get_shape_desc(self, group_idx: int) -> PageBufferShapeDesc:
+        """Return the transfer descriptor used by both staged and direct copies."""
+        return self._transfer_descs[group_idx]
+
+    def get_kv_buffer_shape(
+        self, logical_num_tokens: int, group_idx: int = 0
+    ) -> torch.Size:
+        """Return the object shape, including queries smaller than one chunk."""
+        sd = self.get_shape_desc(group_idx)
+        if sd.pack_kv_per_head:
+            return _packed_shape(sd, logical_num_tokens)
+        return super().get_kv_buffer_shape(logical_num_tokens, group_idx)
 
     def get_kernel_group_kv_pointers(self, kernel_group_idx: int) -> torch.Tensor:
         """Return the device int64 pointer table for a kernel group.

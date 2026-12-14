@@ -10,6 +10,7 @@ One ``@requires_npu`` case checks staging actually lands on device.
 """
 
 # Standard
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
 import contextlib
@@ -21,8 +22,11 @@ import torch
 # First Party
 from lmcache.v1.common.buffer_registration import BufferRegistration
 from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.kv_format.types import LayoutHints
 from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.common.utils import get_group_data_ptrs
+from lmcache.v1.platform.base.ipc_wrapper import KVCache
+from lmcache.v1.platform.devices.cpu.stub_cpu_device import StubCPUDevice
 from lmcache.v1.platform.devices.npu import NpuDeviceSpec
 from lmcache.v1.platform.devices.npu import cache_context as npu_ctx_mod
 from lmcache.v1.platform.devices.npu.cache_context import (
@@ -43,6 +47,9 @@ DT = torch.float32
 F = lmcache_native.EngineKVFormat
 
 _RANK3 = (F.NL_X_NB_BS_HS, F.NL_X_NP_X_NB_BS_ONE_HS)
+_ALL = tuple(range(NL))
+_DENSE = (EngineGroupInfo(0, _ALL, BS),)
+_NHD: LayoutHints = {"kv_layout": "NHD"}
 
 
 def _packed_planes(widths: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
@@ -105,10 +112,157 @@ def _make_temp_buffer(
 ) -> _TempNpuBuffer:
     return _TempNpuBuffer(
         kv_layer_groups_manager=manager,
+        transfer_descs=tuple(group.shape_desc for group in manager.kernel_groups),
         lmcache_tokens_per_chunk=CHUNK,
         device=torch.device("cpu"),
         max_batch_size=max_batch_size,
     )
+
+
+@dataclass
+class _Layer:
+    planes: tuple[torch.Tensor, ...] | torch.Tensor
+
+    def to_tensor(self) -> tuple[torch.Tensor, ...] | torch.Tensor:
+        """Supply real layer views without sharing CPU storage over NPU IPC."""
+        return self.planes
+
+
+def _register_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    layers: list[_Layer],
+    hints: LayoutHints,
+    groups: tuple[EngineGroupInfo, ...],
+) -> NpuCacheContext:
+    """Exercise NPU registration with CPU allocation and stream stand-ins."""
+
+    class _CpuAllocation(str):
+        # The context probes device.type. Torch factories accept a device string.
+        type = "npu"
+
+    monkeypatch.setattr(npu_ctx_mod, "get_device", lambda _: _CpuAllocation("cpu"))
+    monkeypatch.setattr(npu_ctx_mod, "torch_dev", StubCPUDevice())
+    return NpuCacheContext(cast(KVCache, layers), CHUNK, hints, groups)
+
+
+@pytest.mark.parametrize(("heads", "width"), [(1, 256), (2, 512)])
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_registration_packs_bf16_nhd_per_head(
+    monkeypatch: pytest.MonkeyPatch, heads: int, width: int, interleaved: bool
+) -> None:
+    """Staging, Host objects and kernel descriptors agree even for padded blocks."""
+    shape = (NB, 2, BS, heads, 128) if interleaved else (2, NB, BS, heads, 128)
+    layers = [
+        _Layer(torch.empty(shape, dtype=torch.bfloat16).unbind(int(interleaved)))
+        for _ in range(NL)
+    ]
+    with contextlib.closing(_register_on_cpu(monkeypatch, layers, _NHD, _DENSE)) as ctx:
+        assert ctx.get_temp_kernel_group_buffer(0, 0).shape == (1, NL, CHUNK, width)
+        assert ctx.get_kernel_group_shape_dtype(2 * CHUNK, 0) == (
+            torch.Size((1, NL, 2 * CHUNK, width)),
+            torch.bfloat16,
+        )
+        assert ctx.get_kv_buffer_shape(BS) == (1, NL, BS, width)
+        assert ctx.cache_size_per_token() == NL * width * 2
+        desc = ctx.get_shape_desc(0)
+        assert desc.pack_kv_per_head
+        assert (desc.kv_size, desc.num_planes, desc.nh, desc.hs) == (2, 2, heads, 128)
+        assert desc.plane_block_stride_bytes == tuple(
+            t.stride(0) * 2 for t in layers[0].planes
+        )
+        assert not ctx.kv_layer_groups_manager.get_shape_desc(0).pack_kv_per_head
+
+
+@pytest.mark.parametrize("fmt", [F.NL_X_NB_TWO_BS_NH_HS, F.NL_X_NP_X_NB_BS_ONE_HS])
+def test_registration_preserves_other_bf16_layouts(
+    monkeypatch: pytest.MonkeyPatch, fmt: lmcache_native.EngineKVFormat
+) -> None:
+    """Opaque pages and unequal-width MLA planes keep their original layouts."""
+    expected: tuple[int, ...]
+    if fmt == F.NL_X_NB_TWO_BS_NH_HS:
+        layers = [
+            _Layer(torch.empty(NB, 2, BS, NH, HS, dtype=torch.bfloat16))
+            for _ in range(NL)
+        ]
+        expected = (2, NL, CHUNK, NH * HS)
+    else:
+        layers = [
+            _Layer(tuple(t.bfloat16() for t in _packed_planes((8, 2))))
+            for _ in range(NL)
+        ]
+        expected = (NL, CHUNK, 10)
+    with contextlib.closing(_register_on_cpu(monkeypatch, layers, _NHD, _DENSE)) as ctx:
+        assert ctx.get_engine_kv_format(0) == fmt
+        assert not ctx.get_shape_desc(0).pack_kv_per_head
+        assert ctx.get_temp_kernel_group_buffer(0, 0).shape == expected
+
+
+@pytest.mark.parametrize(
+    ("hints", "groups"),
+    [
+        pytest.param({}, _DENSE, id="unknown-layout"),
+        pytest.param({"kv_layout": "HND"}, _DENSE, id="hnd"),
+        pytest.param(_NHD, (), id="no-engine-metadata"),
+        pytest.param(_NHD, (EngineGroupInfo(0, _ALL),), id="unknown-bs"),
+        pytest.param(_NHD, (EngineGroupInfo(0, _ALL, 2 * BS),), id="sub-page"),
+        pytest.param(
+            _NHD, (EngineGroupInfo(0, _ALL, BS, sw_size_tokens=BS),), id="window"
+        ),
+        pytest.param(
+            _NHD, (EngineGroupInfo(0, _ALL, BS, recurrent_state=True),), id="recurrent"
+        ),
+        pytest.param(
+            _NHD, (EngineGroupInfo(0, _ALL, BS, extra_object_group_tag=1),), id="aux"
+        ),
+        pytest.param(
+            _NHD, (EngineGroupInfo(0, _ALL, BS, tp_replicas=2, dcp_shards=2),), id="dcp"
+        ),
+        pytest.param(_NHD, (EngineGroupInfo(0, _ALL[:-1], BS),), id="excluded-layer"),
+        pytest.param(
+            _NHD,
+            (EngineGroupInfo(0, (0, 1), BS), EngineGroupInfo(1, (2, 3), BS)),
+            id="multiple-groups",
+        ),
+    ],
+)
+def test_registration_keeps_split_for_other_groups(
+    monkeypatch: pytest.MonkeyPatch,
+    hints: LayoutHints,
+    groups: tuple[EngineGroupInfo, ...],
+) -> None:
+    """Only a single complete, explicitly described dense group can opt in."""
+    layers = [
+        _Layer(torch.empty(2, NB, BS, NH, HS, dtype=torch.bfloat16).unbind())
+        for _ in range(NL)
+    ]
+    with contextlib.closing(
+        _register_on_cpu(monkeypatch, layers, hints, groups)
+    ) as ctx:
+        for i in range(ctx.kv_layer_groups_manager.num_kernel_groups):
+            assert not ctx.get_shape_desc(i).pack_kv_per_head
+            assert ctx.get_temp_kernel_group_buffer(0, i).shape[0] == 2
+
+
+@pytest.mark.parametrize("case", ["fp16", "v-dtype", "v-width", "v-stride"])
+def test_registration_checks_both_planes_on_every_layer(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The first layer's K geometry alone cannot establish a packed layout."""
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16
+    layers = [
+        _Layer(torch.empty(2, NB, BS, NH, HS, dtype=dtype).unbind()) for _ in range(NL)
+    ]
+    k, v = layers[-1].planes
+    if case == "v-dtype":
+        v = v.half()
+    elif case == "v-width":
+        v = torch.empty(NB, BS, NH, 2 * HS, dtype=dtype)
+    elif case == "v-stride":
+        v = torch.empty(NB, 2, BS, NH, HS, dtype=dtype)[:, 1]
+    layers[-1] = _Layer((k, v))
+    with contextlib.closing(_register_on_cpu(monkeypatch, layers, _NHD, _DENSE)) as ctx:
+        assert not ctx.get_shape_desc(0).pack_kv_per_head
+        assert ctx.get_temp_kernel_group_buffer(0, 0).shape == (2, NL, CHUNK, NH * HS)
 
 
 class _FakeStream:
@@ -302,6 +456,7 @@ def test_temp_buffer_allocates_on_device() -> None:
     )
     buffer = _TempNpuBuffer(
         kv_layer_groups_manager=manager,
+        transfer_descs=tuple(group.shape_desc for group in manager.kernel_groups),
         lmcache_tokens_per_chunk=CHUNK,
         device=device,
         max_batch_size=4,

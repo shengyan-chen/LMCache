@@ -44,6 +44,16 @@ On NPU, leaving ``lmcache.mp.mp_transfer_mode`` unset (or ``auto``) resolves
 to ``lmcache_driven``, so DeepSeek-V4 needs no extra setting; to use
 ``engine_driven`` you must set it explicitly.
 
+.. important::
+
+   In ``lmcache_driven`` mode, the NPU server automatically packs K and V
+   per head for a single full-attention group of matching BF16 NHD planes
+   with one physical slot per token. For example, two local KV heads are
+   stored as ``[K0, V0, K1, V1]`` per token. The device keeps separate planes.
+   Use a fresh cache namespace when switching layouts. Earlier split objects
+   have the same byte size and cache keys. Peers must agree on the object
+   layout, dtype, chunk size, layer order and TP partition.
+
 Supported models and limitations
 --------------------------------
 
